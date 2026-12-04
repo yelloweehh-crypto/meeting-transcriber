@@ -4,7 +4,7 @@
 
 ## 功能
 
-- **語音轉文字**：使用 Whisper Small 辨識中文，輸出附 `[hh:mm:ss]` 時間戳的逐字稿，並轉為台灣繁體。相鄰段落會重疊處理並去除重複，也會過濾 Whisper 在靜音時常見的幻覺字句。
+- **語音轉文字**：預設使用 Whisper large-v3-turbo（WebGPU）辨識中文，瀏覽器不支援時改用 Whisper Small（CPU），輸出附 `[hh:mm:ss]` 時間戳的逐字稿，並轉為台灣繁體。相鄰段落會重疊處理並去除重複，也會過濾 Whisper 在靜音時常見的幻覺字句。
 - **會議紀錄初稿**：用在瀏覽器內執行的 Qwen3 模型分兩階段整理：先分段用自己的話寫重點筆記，再依主題分組成「會議重點」，有決議或待辦時另列。可選「精準」（1.7B）或「輕量」（0.6B）。
 - **事實核對**：每條都要引用逐字稿的段落，程式檢查其中的數字與英文術語是否真的出現在逐字稿中，對不上的條目直接略過；每條後面附上時間，方便回逐字稿核對。
 - **專有名詞對照**：自訂「聽錯的寫法 → 正確寫法」，轉錄時自動替換，也能套用到已經轉好的逐字稿；適合處理固定被聽錯的英文術語或人名。
@@ -31,11 +31,16 @@
 4. 轉錄完成後，可以先手動修正逐字稿，選擇摘要模型，再按「整理會議紀錄」。
 5. 核對決議與待辦事項後，下載檔案。使用共用電腦時，離開前請按「清除暫存內容」。
 
-首次使用需要下載模型（轉錄約 250 MB，摘要 0.6–1.3 GB），畫面會顯示下載百分比與 MB 數，請保持網路連線並讓頁面維持開啟。
+首次使用需要下載模型（轉錄 250–560 MB，摘要 0.6–1.3 GB），畫面會顯示下載百分比與 MB 數，請保持網路連線並讓頁面維持開啟。
 
 ## 系統需求
 
-- 支援 ES module Web Worker 與 WebAssembly 的現代瀏覽器（用於轉錄）。
+- 支援 ES module Web Worker 與 WebAssembly 的現代瀏覽器。
+- 語音模型可在頁面上選擇：
+  1. 精準：Whisper large-v3-turbo（WebGPU、q4f16，約 560 MB），需要 WebGPU 的 `shader-f16` 功能。實測 72 秒錄音約 20 秒轉完，比 Small 快約 3 倍，中文與英文術語也明顯較準。
+  2. 相容：Whisper Small（CPU／WASM、q8，約 250 MB），任何瀏覽器都能用，但較慢也較不準。
+
+  選了 turbo 但瀏覽器不支援或載入失敗時，會在新的 worker 自動改用 Small 繼續轉錄，不必重新開始。
 - 整理會議紀錄時依瀏覽器能力自動選擇，由高到低：
   1. 精準：Qwen3 1.7B（WebGPU、q4f16，約 1.3 GB），需要 WebGPU 的 `shader-f16` 功能。
   2. 輕量：Qwen3 0.6B（WebGPU、q4f16，約 0.6 GB）。
@@ -50,7 +55,7 @@
 | --- | --- |
 | [index.html](index.html) | 頁面與樣式 |
 | [app.js](app.js) | 主執行緒：解碼音檔、切段、管理 worker、自動暫存、匯出檔案 |
-| [transcribe.js](transcribe.js) | 轉錄 worker：Whisper Small（WASM、q8）＋ OpenCC 簡轉繁 |
+| [transcribe.js](transcribe.js) | 轉錄 worker：Whisper large-v3-turbo（WebGPU、q4f16）或 Whisper Small（WASM、q8）＋ OpenCC 簡轉繁 |
 | [summarize.js](summarize.js) | 摘要 worker：選擇並載入 Qwen3 模型，逐段擷取條目 |
 | [minutes.js](minutes.js) | 會議紀錄的純函式：逐字稿過濾與合併段落、分段、解析筆記與分組、事實核對、範例外洩過濾、去重、主題合併、排版 |
 | [text-utils.js](text-utils.js) | 轉錄用的純文字處理：幻覺過濾、重複壓縮、重疊去重、專有名詞對照、中英文空格 |
@@ -100,7 +105,8 @@ npm test
 
 - 音訊段落的重疊去重是啟發式做法：兩段對同一句話辨識結果不同時，仍可能留下少量重複；重疊少於 3 個字時不會去除。
 - 幻覺過濾使用固定的字句清單，清單以外的幻覺不會被過濾。
-- Whisper Small 在中文模式下常把英文詞音譯成中文字。專有名詞對照只能修正固定、可預期的錯誤；要根本改善中英夾雜的辨識，需要換用更大或專門調校的語音模型（例如 Whisper large-v3-turbo、Breeze-ASR-25）。
+- Whisper 在中文模式下仍會把部分英文術語聽錯或音譯成中文字（turbo 比 Small 好很多，但未根除）。專有名詞對照可以修正固定、可預期的錯誤。
+- 曾評估針對台灣華語與中英夾雜微調的 Breeze-ASR-25，但目前唯一的瀏覽器版社群轉檔（markno5/Breeze-ASR-25-ONNX）有缺陷：q4f16 版把形狀推算需要的常數放進外部檔案，ONNX Runtime 無法建立 session（Transformers.js 3.8.1 與 4.3.2 都失敗）；q8 版的解碼器是單一 1.2 GB 檔案，有記憶體不足的風險。要使用需自行重新轉檔。
 - 中英文空格只處理英文字母，不處理阿拉伯數字（例如「12月10日」維持原樣）。
 - 解碼音檔時瀏覽器仍需一次載入整段音訊，長錄音在記憶體較小的裝置上可能讓分頁當掉，這種情況頁面無法攔截。
 - 事實核對只檢查數字與英文術語是否出現在逐字稿，以及用字是否大致相關，不理解語意：模型把意思說錯（例如因果顛倒）、把逐字稿裡另一處出現過的數字套錯地方（實測把「二月十號」寫成「二月二十日」，因為逐字稿另有「一月二十號」），或寫錯中文人名時，核對都擋不住。每條附上的時間就是為了讓人回逐字稿確認。
@@ -112,6 +118,7 @@ npm test
 ## 相依套件
 
 - [Transformers.js](https://huggingface.co/docs/transformers.js) `@huggingface/transformers@3.8.1`
+- [onnx-community/whisper-large-v3-turbo](https://huggingface.co/onnx-community/whisper-large-v3-turbo)（鎖定 commit `360ebcd`）
 - [onnx-community/whisper-small](https://huggingface.co/onnx-community/whisper-small)
 - [huggingworld/Qwen3-1.7B](https://huggingface.co/huggingworld/Qwen3-1.7B)（社群轉檔，鎖定 commit `31783cf`）
 - [onnx-community/Qwen3-0.6B-ONNX](https://huggingface.co/onnx-community/Qwen3-0.6B-ONNX)

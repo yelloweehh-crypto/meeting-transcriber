@@ -1,8 +1,8 @@
 import { applyGlossary, parseGlossary, spaceMixedText, trimOverlap } from './text-utils.js?v=2';
 
 const $ = id => document.getElementById(id);
-const [audio, start, stop, status, progress, transcript, minutes, clear, model, glossary] =
-  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model', 'glossary'].map($);
+const [audio, start, stop, status, progress, transcript, minutes, clear, model, glossary, asrModel] =
+  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model', 'glossary', 'asr-model'].map($);
 const RATE = 16000;
 const MAX_SECONDS = 7200;
 // Each window owns 24 s of audio and sees 3 s more on both sides: 24 + 3 * 2 = 30 s, Whisper's input length.
@@ -32,20 +32,24 @@ for (const field of [transcript, minutes, glossary]) {
   field.addEventListener('input', () => save(field));
 }
 
-// Remember the chosen summary model in this browser.
-try {
-  const storedModel = localStorage.getItem(STORAGE_PREFIX + 'model');
-  if ([...model.options].some(option => option.value === storedModel)) model.value = storedModel;
-} catch {
-  // Ignore unavailable storage.
-}
-model.onchange = () => {
+// Remember the chosen transcription and summary models in this browser.
+function remember(select, key) {
   try {
-    localStorage.setItem(STORAGE_PREFIX + 'model', model.value);
+    const stored = localStorage.getItem(STORAGE_PREFIX + key);
+    if ([...select.options].some(option => option.value === stored)) select.value = stored;
   } catch {
     // Ignore unavailable storage.
   }
-};
+  select.onchange = () => {
+    try {
+      localStorage.setItem(STORAGE_PREFIX + key, select.value);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  };
+}
+remember(model, 'model');
+remember(asrModel, 'asr-model');
 
 clear.onclick = () => {
   if (!confirm('要清除逐字稿、會議紀錄、專有名詞對照及這個瀏覽器中的暫存嗎？')) return;
@@ -69,7 +73,7 @@ audio.onchange = () => {
 function finish(message) {
   worker?.terminate?.();
   worker = undefined;
-  audio.disabled = clear.disabled = false;
+  audio.disabled = clear.disabled = asrModel.disabled = false;
   start.disabled = !audio.files.length;
   stop.disabled = true;
   status.textContent = message;
@@ -121,7 +125,7 @@ start.onclick = async () => {
   const file = audio.files[0];
   if (!file) return;
   if (transcript.value.trim() && !confirm('開始新轉錄會清除目前的逐字稿。繼續嗎？')) return;
-  start.disabled = audio.disabled = clear.disabled = true;
+  start.disabled = audio.disabled = clear.disabled = asrModel.disabled = true;
   stop.disabled = false;
   progress.value = 0;
   status.textContent = '讀取錄音中…';
@@ -145,40 +149,57 @@ start.onclick = async () => {
     let offset = 0;
     let windowStart = 0;
     let tail = '';
+    let current = asrModel.value;
+    let modelName = '';
     const send = () => {
       windowStart = Math.max(0, offset - overlap);
       const segment = samples.slice(windowStart, Math.min(offset + own + overlap, samples.length));
-      job.postMessage({ samples: segment }, [segment.buffer]);
+      job.postMessage({ samples: segment, model: current }, [segment.buffer]);
     };
-    job = new Worker('./transcribe.js?v=8', { type: 'module' });
-    worker = job;
-    job.onmessage = ({ data }) => {
-      if (worker !== job) return;
-      if (data.error) return finish(data.error);
-      if (data.status) {
-        status.textContent = data.status;
-        return;
-      }
-      const ownEnd = Math.min(offset + own, samples.length);
-      for (const chunk of data.chunks) {
-        const [from, to] = chunk.timestamp ?? [];
-        const begin = from == null ? offset : windowStart + from * RATE;
-        const middle = to == null ? begin : (begin + windowStart + to * RATE) / 2;
-        // A chunk centred in the overlap belongs to the neighbouring window, which hears it in full.
-        if (chunk.timestamp && (middle < offset || middle >= ownEnd)) continue;
-        const text = trimOverlap(tail, spaceMixedText(applyGlossary(chunk.text.trim(), terms)));
-        if (!text) continue;
-        transcript.value += '[' + time(begin / RATE) + '] ' + text + '\n';
-        tail = (tail + text).slice(-60);
-      }
-      save(transcript);
-      offset = ownEnd;
-      progress.value = offset / samples.length;
-      if (offset >= samples.length) return finish(transcript.value.trim() ? '轉錄完成。' : '轉錄完成，未辨識到文字。');
-      status.textContent = '轉錄中… ' + Math.floor(progress.value * 100) + '%';
-      send();
+    const spawn = () => {
+      job = new Worker('./transcribe.js?v=9', { type: 'module' });
+      worker = job;
+      job.onmessage = ({ data }) => {
+        if (worker !== job) return;
+        if (data.error) return finish(data.error);
+        // The chosen model cannot run here: retry the same window with the fallback model in a fresh worker.
+        if (data.fallback) {
+          status.textContent = data.status;
+          job.terminate();
+          current = data.fallback;
+          spawn();
+          send();
+          return;
+        }
+        if (data.status) {
+          status.textContent = data.status;
+          if (data.model) modelName = data.model;
+          return;
+        }
+        const ownEnd = Math.min(offset + own, samples.length);
+        for (const chunk of data.chunks) {
+          const [from, to] = chunk.timestamp ?? [];
+          const begin = from == null ? offset : windowStart + from * RATE;
+          const middle = to == null ? begin : (begin + windowStart + to * RATE) / 2;
+          // A chunk centred in the overlap belongs to the neighbouring window, which hears it in full.
+          if (chunk.timestamp && (middle < offset || middle >= ownEnd)) continue;
+          const text = trimOverlap(tail, spaceMixedText(applyGlossary(chunk.text.trim(), terms)));
+          if (!text) continue;
+          transcript.value += '[' + time(begin / RATE) + '] ' + text + '\n';
+          tail = (tail + text).slice(-60);
+        }
+        save(transcript);
+        offset = ownEnd;
+        progress.value = offset / samples.length;
+        if (offset >= samples.length) {
+          return finish((transcript.value.trim() ? '轉錄完成' : '轉錄完成，未辨識到文字') + (modelName ? '（' + modelName + '）。' : '。'));
+        }
+        status.textContent = '轉錄中… ' + Math.floor(progress.value * 100) + '%';
+        send();
+      };
+      job.onerror = () => finish('無法載入轉錄工具，請確認網路並重試。');
     };
-    job.onerror = () => finish('無法載入轉錄工具，請確認網路並重試。');
+    spawn();
     status.textContent = '載入模型中…';
     send();
   } catch (error) {

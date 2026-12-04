@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  chineseToNumber, dedupeItems, formatMinutes, formatPrompt, normalizeNumbers, numbersOf, packEntries,
-  parseItems, parseTranscript, similarity, support, verifyItems,
+  buildTopics, chineseToNumber, dedupeItems, dropExampleLeaks, englishTermsOf, factsSupported, filterInformative, formatMinutes,
+  formatNotes, formatPrompt, mergeFragments, mergeTopics, normalizeNumbers, numbersOf, packEntries, packNotes,
+  parseGroups, parseItems, parseTranscript, similarity, support, verifyItems,
 } from '../minutes.js';
 
 const TRANSCRIPT = [
@@ -30,9 +31,9 @@ describe('parseTranscript', () => {
 });
 
 describe('packEntries and formatPrompt', () => {
-  test('defaults to about 400 characters per part', () => {
-    const entries = parseTranscript(Array.from({ length: 30 }, () => '甲'.repeat(40)).join('\n'));
-    assert.ok(packEntries(entries).every(part => part.reduce((sum, entry) => sum + entry.text.length, 0) <= 400));
+  test('defaults to about 1500 characters per part', () => {
+    const entries = parseTranscript(Array.from({ length: 80 }, () => '甲'.repeat(40)).join('\n'));
+    assert.ok(packEntries(entries).every(part => part.reduce((sum, entry) => sum + entry.text.length, 0) <= 1500));
     assert.ok(packEntries(entries).length > 1);
   });
 
@@ -63,11 +64,15 @@ describe('parseItems', () => {
       '待辦|3|更新測試案例',
     ].join('\n');
     assert.deepEqual(parseItems(output), [
-      { kind: '摘要', id: 1, content: '網站原訂12月10日上線，因付款流程有錯誤而延後一週。' },
+      { kind: '重點', id: 1, content: '網站原訂12月10日上線，因付款流程有錯誤而延後一週。' },
       { kind: '決議', id: 4, content: '新版網站改在12月17日上線。' },
       { kind: '待辦', id: 2, content: '修好付款錯誤', owner: '小明', deadline: '12月15日前' },
       { kind: '待辦', id: 3, content: '更新測試案例', owner: '待確認', deadline: '待確認' },
     ]);
+  });
+
+  test('reads 重點 and treats 摘要 as the same kind', () => {
+    assert.deepEqual(parseItems('重點｜L2｜甲乙丙丁戊\n摘要｜L3｜己庚辛壬癸').map(item => item.kind), ['重點', '重點']);
   });
 
   test('accepts bracketed or spaced line labels', () => {
@@ -135,6 +140,12 @@ describe('verifyItems', () => {
     assert.equal(verifyItems([{ ...claim, id: 7 }], lines).dropped, 1);
   });
 
+  test('turns a decision without a decision word into a note', () => {
+    const lines = parseTranscript('PASS 可以是多個欄位，和 query 組合後排序。\n實際上只要排前 10 個就可以。');
+    const { kept } = verifyItems([{ kind: '決議', id: 2, content: '只排前 10 個' }], lines);
+    assert.equal(kept[0].kind, '重點');
+  });
+
   test('drops items citing a line outside the part', () => {
     assert.equal(verifyItems([{ kind: '決議', id: 99, content: '新版網站改在12月17日上線' }], part).dropped, 1);
   });
@@ -170,11 +181,29 @@ describe('verifyItems', () => {
   });
 });
 
+describe('dropExampleLeaks', () => {
+  test('drops items using example-only words the transcript never says', () => {
+    const items = [
+      { kind: '重點', id: 1, content: '聯絡資訊部處理印表機故障' },
+      { kind: '待辦', id: 2, content: '補測試', owner: '小王', deadline: '待確認' },
+      { kind: '重點', id: 3, content: '舊會員資料轉移需資訊部確認' },
+    ];
+    const { kept, dropped } = dropExampleLeaks(items, ['印表機', '小王'], '舊會員資料要轉移，要找資訊部確認');
+    assert.deepEqual(kept.map(item => item.id), [3]);
+    assert.equal(dropped, 2);
+  });
+
+  test('keeps example words that the transcript really uses', () => {
+    const items = [{ kind: '重點', id: 1, content: '印表機故障先送修' }];
+    assert.equal(dropExampleLeaks(items, ['印表機'], '印表機壞了').kept.length, 1);
+  });
+});
+
 describe('dedupeItems', () => {
   test('keeps the first of similar summaries and to-dos', () => {
     const items = dedupeItems([
-      { kind: '摘要', id: 1, content: '付款流程有錯誤，網站延後一週' },
-      { kind: '摘要', id: 9, content: '付款流程有錯誤，網站延後一週。' },
+      { kind: '重點', id: 1, content: '付款流程有錯誤，網站延後一週' },
+      { kind: '重點', id: 9, content: '付款流程有錯誤，網站延後一週。' },
       { kind: '待辦', id: 2, content: '修好付款錯誤' },
     ]);
     assert.deepEqual(items.map(item => item.id), [1, 2]);
@@ -201,30 +230,152 @@ describe('dedupeItems', () => {
 
   test('drops an item that repeats a more actionable kind', () => {
     const items = dedupeItems([
-      { kind: '摘要', id: 1, content: '新版網站改在12月17日上線' },
+      { kind: '重點', id: 1, content: '新版網站改在12月17日上線' },
       { kind: '決議', id: 2, content: '新版網站改在12月17日上線。' },
-      { kind: '摘要', id: 3, content: '常見問題頁面由佩君負責' },
+      { kind: '重點', id: 3, content: '常見問題頁面由佩君負責' },
       { kind: '待辦', id: 4, content: '常見問題頁面上線', owner: '佩君', deadline: '1月15號前' },
-      { kind: '摘要', id: 5, content: '客服電話量增加30%' },
+      { kind: '重點', id: 5, content: '客服電話量增加30%' },
     ]);
     assert.deepEqual(items.map(item => item.id), [2, 4, 5]);
   });
 });
 
+describe('mergeFragments', () => {
+  test('joins short fragments into paragraphs and keeps the first timestamp', () => {
+    const entries = parseTranscript(['[00:00:06] 再去調一個 rerank stage', '[00:00:08] 所以他的語法我也摘錄了一下', '[00:00:13] 然後裡面 query,past。', '[00:00:16] 這是他的屬性'].join('\n'));
+    assert.deepEqual(mergeFragments(entries, 25), [
+      { id: 1, time: '00:00:06', text: '再去調一個 rerank stage，所以他的語法我也摘錄了一下' },
+      { id: 2, time: '00:00:13', text: '然後裡面 query,past。這是他的屬性' },
+    ]);
+  });
+
+  test('returns nothing for no entries', () => {
+    assert.deepEqual(mergeFragments([]), []);
+  });
+});
+
+describe('filterInformative', () => {
+  test('drops sentences too short to carry information but keeps ids', () => {
+    const entries = filterInformative(parseTranscript('好。\n對對對\n再去調一個 rerank stage\n嗯'));
+    assert.deepEqual(entries.map(entry => entry.id), [3]);
+  });
+});
+
+describe('facts', () => {
+  test('finds English terms in lower case', () => {
+    assert.deepEqual(englishTermsOf('用 Cross-Encoder 做 rerank，換成 bge-m3。'), ['cross-encoder', 'rerank', 'bge-m3']);
+  });
+
+  test('accepts rewording but not new numbers or English terms', () => {
+    const source = '新的 cross-encoder 在 eval set 上 NDCG 從 0.62 提升到 0.71';
+    assert.ok(factsSupported('Cross-encoder 讓 NDCG 由 0.62 升到 0.71', source));
+    assert.equal(factsSupported('NDCG 升到 0.75', source), false);
+    assert.equal(factsSupported('改用 ColBERT 後 NDCG 提升', source), false);
+  });
+});
+
+describe('verifyItems for notes', () => {
+  const part = parseTranscript([
+    '[00:00:06] 再去調一個 rerank stage',
+    '[00:00:20] rerank 會先把 query 跟 passage 一起丟進模型算分數',
+    '[00:01:10] 缺點是計算成本比較高，所以只對前面幾筆做',
+  ].join('\n'));
+
+  test('keeps a reworded note whose facts appear in the part', () => {
+    const { kept } = verifyItems([{ kind: '重點', id: 2, content: 'rerank 把 query 與 passage 一起送入模型評分，但計算成本較高' }], part);
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].time, '00:00:20');
+  });
+
+  test('drops a note with an English term the part never mentions', () => {
+    assert.equal(verifyItems([{ kind: '重點', id: 2, content: 'rerank 使用 BM25 分數計算成本較高' }], part).dropped, 1);
+  });
+
+  test('drops a note unrelated to the part', () => {
+    assert.equal(verifyItems([{ kind: '重點', id: 2, content: '下週要辦部門聚餐並訂好餐廳位置' }], part).dropped, 1);
+  });
+});
+
+describe('topics', () => {
+  const notes = [
+    { kind: '重點', id: 2, time: '00:00:20', content: 'rerank 把 query 與 passage 一起送入模型評分' },
+    { kind: '重點', id: 3, time: '00:01:10', content: 'rerank 計算成本較高，只對前面幾筆做' },
+    { kind: '重點', id: 9, time: '00:02:30', content: '印表機故障先送修' },
+  ];
+  const source = 'rerank 會先把 query 跟 passage 一起丟進模型算分數。缺點是計算成本比較高。印表機壞了先送修。';
+
+  test('numbers notes for the prompt', () => {
+    assert.equal(formatNotes(notes.slice(0, 2)), 'N1 rerank 把 query 與 passage 一起送入模型評分\nN2 rerank 計算成本較高，只對前面幾筆做');
+  });
+
+  test('packs notes into batches', () => {
+    assert.deepEqual(packNotes(notes, 40).map(group => group.length), [1, 2]);
+  });
+
+  test('parses grouping lines and ignores other text', () => {
+    assert.deepEqual(parseGroups('說明文字\n主題｜Rerank 機制：｜N1,N2\n- 主題|設備|3'), [
+      { title: 'Rerank 機制', refs: [1, 2] },
+      { title: '設備', refs: [3] },
+    ]);
+  });
+
+  test('builds topics from the original notes in transcript order', () => {
+    assert.deepEqual(buildTopics([{ title: 'rerank', refs: [2, 1] }, { title: '設備', refs: [3] }], notes, source), [
+      { title: 'rerank', points: [
+        { text: 'rerank 把 query 與 passage 一起送入模型評分', id: 2, time: '00:00:20' },
+        { text: 'rerank 計算成本較高，只對前面幾筆做', id: 3, time: '00:01:10' },
+      ] },
+      { title: '設備', points: [{ text: '印表機故障先送修', id: 9, time: '00:02:30' }] },
+    ]);
+  });
+
+  test('assigns each note once and puts unassigned notes under 其他', () => {
+    const topics = buildTopics([{ title: 'rerank', refs: [1, 7] }, { title: '重複', refs: [1] }], notes, source);
+    assert.deepEqual(topics.map(topic => [topic.title, topic.points.map(point => point.id)]), [['rerank', [2]], ['其他', [3, 9]]]);
+  });
+
+  test('keeps all notes untitled when the model gives no groups', () => {
+    assert.deepEqual(buildTopics([], notes, source).map(topic => [topic.title, topic.points.length]), [['', 3]]);
+  });
+
+  test('clears a title that states facts not in the transcript', () => {
+    assert.equal(buildTopics([{ title: 'ColBERT 評估', refs: [3] }], notes, source)[0].title, '');
+  });
+
+  test('merges topics with similar titles and drops repeated points', () => {
+    const merged = mergeTopics([
+      { title: 'rerank 機制', points: [{ text: 'rerank 精準但成本高', id: 2 }] },
+      { title: '設備', points: [{ text: '印表機送修', id: 9 }] },
+      { title: 'rerank 機制說明', points: [{ text: 'rerank 精準但成本高。', id: 12 }, { text: '只對前幾筆做 rerank', id: 13 }] },
+    ]);
+    assert.deepEqual(merged.map(topic => [topic.title, topic.points.map(point => point.id)]), [['rerank 機制', [2, 13]], ['設備', [9]]]);
+  });
+});
+
 describe('formatMinutes', () => {
-  test('lays out three sections with a source label on every item', () => {
+  test('lists topic highlights, then decisions and to-dos when present', () => {
     assert.equal(formatMinutes([
-      { kind: '決議', id: 4, content: '新版網站改在12月17日上線', time: '00:00:28' },
-      { kind: '待辦', id: 2, content: '修好付款錯誤', owner: '小明', deadline: '12月15日前', time: null },
+      { title: 'Rerank 機制', points: [{ text: 'rerank 精準但成本高', id: 2, time: '00:00:20' }] },
+      { title: '', points: [{ text: '印表機送修', id: 9, time: null }] },
+    ], [
+      { kind: '重點', id: 2, content: '不會出現在決議或待辦' },
+      { kind: '決議', id: 4, content: '只對前 50 筆做 rerank', time: '00:00:28' },
+      { kind: '待辦', id: 5, content: '改 pipeline', owner: '待確認', deadline: '待確認', time: '00:00:30' },
     ]), [
-      '討論摘要',
-      '- 逐字稿中未找到',
+      '會議重點',
+      '■ Rerank 機制',
+      '- rerank 精準但成本高 [00:00:20]',
+      '- 印表機送修 [第 9 段]',
       '',
       '會議決議',
-      '- 新版網站改在12月17日上線 [00:00:28]',
+      '- 只對前 50 筆做 rerank [00:00:28]',
       '',
       '待辦事項（事項／負責人／期限）',
-      '- 修好付款錯誤／小明／12月15日前 [第 2 句]',
+      '- 改 pipeline／待確認／待確認 [00:00:30]',
     ].join('\n'));
+  });
+
+  test('omits empty decision and to-do sections', () => {
+    assert.equal(formatMinutes([], []), '會議重點\n- 逐字稿中未找到');
   });
 });

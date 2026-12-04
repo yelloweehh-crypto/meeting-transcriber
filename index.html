@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>會議錄音轉錄</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f1f5f3;color:#16342b;font:16px/1.6 system-ui,sans-serif}main{max-width:760px;margin:auto;padding:clamp(16px,5vw,52px)}h1{font-size:clamp(32px,7vw,52px);line-height:1.15;margin-bottom:12px}h2{margin-top:0}section{background:white;border:1px solid #cadad3;border-radius:18px;padding:clamp(16px,4vw,28px);margin:20px 0}label,textarea,progress{display:block;width:100%}textarea{min-height:210px;padding:12px;border:1px solid #708d81;border-radius:8px;font:inherit;resize:vertical}button{min-height:44px;background:#15634d;color:white;border:0;border-radius:9px;padding:9px 16px;margin-top:12px;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:default}input{max-width:100%;margin-top:8px}progress{accent-color:#15634d}#status{overflow-wrap:anywhere}
+*{box-sizing:border-box}body{margin:0;background:#f1f5f3;color:#16342b;font:16px/1.6 system-ui,sans-serif}main{max-width:760px;margin:auto;padding:clamp(16px,5vw,52px)}h1{font-size:clamp(32px,7vw,52px);line-height:1.15;margin-bottom:12px}h2{margin-top:0}section{background:white;border:1px solid #cadad3;border-radius:18px;padding:clamp(16px,4vw,28px);margin:20px 0}label,textarea,progress,select{display:block;width:100%}select{min-height:44px;margin-top:8px;padding:8px;border:1px solid #708d81;border-radius:8px;font:inherit;background:white}textarea{min-height:210px;padding:12px;border:1px solid #708d81;border-radius:8px;font:inherit;resize:vertical}button{min-height:44px;background:#15634d;color:white;border:0;border-radius:9px;padding:9px 16px;margin-top:12px;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:default}input{max-width:100%;margin-top:8px}progress{accent-color:#15634d}#status{overflow-wrap:anywhere}
 </style>
 <main>
 <h1>會議錄音轉錄</h1>
@@ -25,6 +25,11 @@
 </section>
 <section>
 <h2><label for="minutes">會議紀錄</label></h2>
+<label for="model">摘要模型（免費，在瀏覽器內執行）</label>
+<select id="model">
+<option value="accurate">精準：Qwen3 1.7B（約 1.3 GB，需要支援 WebGPU）</option>
+<option value="light">輕量：Qwen3 0.6B（約 0.6 GB，品質明顯較差）</option>
+</select>
 <button id="summarize">整理會議紀錄</button>
 <p id="minutes-status" role="status"></p>
 <textarea id="minutes">會議名稱
@@ -45,7 +50,7 @@
 <button id="clear">清除暫存內容</button>
 </section>
 </main>
-<script type="module" src="./app.js?v=13"></script>
+<script type="module" src="./app.js?v=19"></script>
 </html>
 
 

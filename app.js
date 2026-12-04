@@ -1,8 +1,8 @@
 import { trimOverlap } from './text-utils.js?v=1';
 
 const $ = id => document.getElementById(id);
-const [audio, start, stop, status, progress, transcript, minutes, clear] =
-  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear'].map($);
+const [audio, start, stop, status, progress, transcript, minutes, clear, model] =
+  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model'].map($);
 const RATE = 16000;
 const MAX_SECONDS = 7200;
 // Each window owns 24 s of audio and sees 3 s more on both sides: 24 + 3 * 2 = 30 s, Whisper's input length.
@@ -31,6 +31,21 @@ for (const field of [transcript, minutes]) {
   }
   field.addEventListener('input', () => save(field));
 }
+
+// Remember the chosen summary model in this browser.
+try {
+  const storedModel = localStorage.getItem(STORAGE_PREFIX + 'model');
+  if ([...model.options].some(option => option.value === storedModel)) model.value = storedModel;
+} catch {
+  // Ignore unavailable storage.
+}
+model.onchange = () => {
+  try {
+    localStorage.setItem(STORAGE_PREFIX + 'model', model.value);
+  } catch {
+    // Ignore unavailable storage.
+  }
+};
 
 clear.onclick = () => {
   if (!confirm('要清除逐字稿、會議紀錄及這個瀏覽器中的暫存嗎？')) return;
@@ -190,9 +205,8 @@ for (const button of document.querySelectorAll('[data-export]')) {
 
 $('summarize').onclick = () => {
   const notice = $('minutes-status');
-  const source = transcript.value.replace(/\[\d{1,3}:\d{2}(?::\d{2})?\]/g, '');
-  const lines = source.split(/(?<=[。！？；])|\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (!lines.length) {
+  const text = transcript.value;
+  if (!text.replace(/\[\d{1,3}:\d{2}(?::\d{2})?\]/g, '').trim()) {
     notice.textContent = '請先完成轉錄或貼上逐字稿。';
     return;
   }
@@ -214,22 +228,32 @@ $('summarize').onclick = () => {
     clearTimeout(timer);
     timer = setTimeout(() => finish('整理逾時：超過 4 分鐘沒有進度，請縮短逐字稿後重試。'), 240000);
   };
-  try {
-    job = new Worker('./summarize.js?v=13', { type: 'module' });
+  // `from` is the index of the model setup to try; the worker asks for a fresh worker when a setup fails to load.
+  const launch = from => {
+    job?.terminate();
+    job = new Worker('./summarize.js?v=19', { type: 'module' });
     arm();
     job.onerror = () => finish('無法載入摘要工具，請重新整理後重試。');
     job.onmessage = ({ data }) => {
-      if (data.progress) {
+      if (data.retry !== undefined) {
+        notice.textContent = data.progress;
+        launch(data.retry);
+      } else if (data.progress) {
         notice.textContent = data.progress;
         arm();
       } else if (data.error) finish(data.error);
       else if (data.minutes) {
         minutes.value = data.minutes;
         save(minutes);
-        finish('已整理會議紀錄，請核對決議及待辦。');
+        finish('已用 ' + data.model + ' 整理會議紀錄'
+          + (data.dropped ? '，略過 ' + data.dropped + ' 個無法對應逐字稿的條目' : '')
+          + '。每條後面的時間可回逐字稿核對。');
       }
     };
-    job.postMessage(lines);
+    job.postMessage({ text, model: model.value, from });
+  };
+  try {
+    launch(0);
   } catch {
     finish('無法啟動摘要工具。');
   }

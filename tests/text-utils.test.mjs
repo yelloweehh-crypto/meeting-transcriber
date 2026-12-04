@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { cleanChunkText, collapseRepeats, packLines, trimOverlap } from '../text-utils.js';
+import { cleanChunkText, collapseRepeats, trimOverlap } from '../text-utils.js';
 
 describe('collapseRepeats', () => {
   test('collapses a unit repeated four or more times', () => {
@@ -78,39 +78,5 @@ describe('trimOverlap', () => {
   test('keeps text without overlap or without previous text', () => {
     assert.equal(trimOverlap('', '開始開會'), '開始開會');
     assert.equal(trimOverlap('上一段內容', '完全不同的句子'), '完全不同的句子');
-  });
-});
-
-describe('packLines', () => {
-  test('joins lines with a newline up to the limit', () => {
-    assert.deepEqual(packLines(['aaa', 'bbb', 'cc'], 7), ['aaa\nbbb', 'cc']);
-  });
-
-  test('counts the joining newline against the limit', () => {
-    assert.deepEqual(packLines(['aaa', 'bbbb'], 7), ['aaa', 'bbbb']);
-  });
-
-  test('never splits a line that fits', () => {
-    assert.deepEqual(packLines(['abcd', 'ef'], 4), ['abcd', 'ef']);
-  });
-
-  test('splits a single line longer than the limit', () => {
-    assert.deepEqual(packLines(['abcdefghij'], 4), ['abcd', 'efgh', 'ij']);
-  });
-
-  test('keeps every character across parts', () => {
-    const lines = Array.from({ length: 50 }, (_, index) => '第' + index + '句發言內容。');
-    const parts = packLines(lines, 40);
-    assert.ok(parts.every(part => part.length <= 40));
-    assert.equal(parts.join('\n'), lines.join('\n'));
-  });
-
-  test('returns no parts for no lines', () => {
-    assert.deepEqual(packLines([]), []);
-  });
-
-  test('defaults to 2200 characters per part', () => {
-    const parts = packLines(['字'.repeat(2200), '字'.repeat(10)]);
-    assert.deepEqual(parts.map(part => part.length), [2200, 10]);
   });
 });

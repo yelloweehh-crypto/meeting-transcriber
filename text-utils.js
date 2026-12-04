@@ -42,20 +42,3 @@ export function trimOverlap(previous, current, minimum = 3) {
   }
   return current;
 }
-
-// Group lines into parts of at most `limit` characters without splitting a line, unless one line alone is too long.
-export function packLines(lines, limit = 2200) {
-  const parts = [];
-  let current = '';
-  for (const line of lines) {
-    for (const piece of line.match(new RegExp(`[\\s\\S]{1,${limit}}`, 'g')) ?? []) {
-      if (current && current.length + 1 + piece.length > limit) {
-        parts.push(current);
-        current = '';
-      }
-      current = current ? current + '\n' + piece : piece;
-    }
-  }
-  if (current) parts.push(current);
-  return parts;
-}

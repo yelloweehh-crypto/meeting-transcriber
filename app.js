@@ -1,8 +1,8 @@
-import { trimOverlap } from './text-utils.js?v=1';
+import { applyGlossary, parseGlossary, spaceMixedText, trimOverlap } from './text-utils.js?v=2';
 
 const $ = id => document.getElementById(id);
-const [audio, start, stop, status, progress, transcript, minutes, clear, model] =
-  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model'].map($);
+const [audio, start, stop, status, progress, transcript, minutes, clear, model, glossary] =
+  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model', 'glossary'].map($);
 const RATE = 16000;
 const MAX_SECONDS = 7200;
 // Each window owns 24 s of audio and sees 3 s more on both sides: 24 + 3 * 2 = 30 s, Whisper's input length.
@@ -13,7 +13,7 @@ let worker;
 
 class UserFacingError extends Error {}
 
-// Autosave both text areas in this browser so a reload does not lose them.
+// Autosave the text areas in this browser so a reload does not lose them.
 function save(field) {
   try {
     localStorage.setItem(STORAGE_PREFIX + field.id, field.value);
@@ -22,7 +22,7 @@ function save(field) {
   }
 }
 
-for (const field of [transcript, minutes]) {
+for (const field of [transcript, minutes, glossary]) {
   try {
     const stored = localStorage.getItem(STORAGE_PREFIX + field.id);
     if (stored !== null) field.value = stored;
@@ -48,10 +48,11 @@ model.onchange = () => {
 };
 
 clear.onclick = () => {
-  if (!confirm('要清除逐字稿、會議紀錄及這個瀏覽器中的暫存嗎？')) return;
+  if (!confirm('要清除逐字稿、會議紀錄、專有名詞對照及這個瀏覽器中的暫存嗎？')) return;
   transcript.value = '';
   minutes.value = minutes.defaultValue;
-  for (const field of [transcript, minutes]) {
+  glossary.value = '';
+  for (const field of [transcript, minutes, glossary]) {
     try {
       localStorage.removeItem(STORAGE_PREFIX + field.id);
     } catch {
@@ -138,6 +139,7 @@ start.onclick = async () => {
     if (samples.length / RATE > MAX_SECONDS + 0.5) throw new UserFacingError('請選取 120 分鐘以內的錄音。');
     transcript.value = '';
     save(transcript);
+    const terms = parseGlossary(glossary.value);
     const own = OWN_SECONDS * RATE;
     const overlap = OVERLAP_SECONDS * RATE;
     let offset = 0;
@@ -148,7 +150,7 @@ start.onclick = async () => {
       const segment = samples.slice(windowStart, Math.min(offset + own + overlap, samples.length));
       job.postMessage({ samples: segment }, [segment.buffer]);
     };
-    job = new Worker('./transcribe.js?v=5', { type: 'module' });
+    job = new Worker('./transcribe.js?v=8', { type: 'module' });
     worker = job;
     job.onmessage = ({ data }) => {
       if (worker !== job) return;
@@ -164,7 +166,7 @@ start.onclick = async () => {
         const middle = to == null ? begin : (begin + windowStart + to * RATE) / 2;
         // A chunk centred in the overlap belongs to the neighbouring window, which hears it in full.
         if (chunk.timestamp && (middle < offset || middle >= ownEnd)) continue;
-        const text = trimOverlap(tail, chunk.text.trim());
+        const text = trimOverlap(tail, spaceMixedText(applyGlossary(chunk.text.trim(), terms)));
         if (!text) continue;
         transcript.value += '[' + time(begin / RATE) + '] ' + text + '\n';
         tail = (tail + text).slice(-60);
@@ -186,6 +188,25 @@ start.onclick = async () => {
   }
 };
 stop.onclick = () => finish('已停止，可保留目前的逐字稿。');
+
+// Re-apply the glossary and spacing to a transcript that already exists, leaving the timestamps untouched.
+$('apply-glossary').onclick = () => {
+  const notice = $('glossary-status');
+  const terms = parseGlossary(glossary.value);
+  if (!transcript.value.trim()) {
+    notice.textContent = '目前沒有逐字稿。';
+    return;
+  }
+  const before = transcript.value;
+  transcript.value = before.split('\n').map(line => {
+    const [, stamp = '', text] = line.match(/^(\[\d{1,3}:\d{2}(?::\d{2})?\]\s*)?(.*)$/);
+    return stamp + spaceMixedText(applyGlossary(text, terms));
+  }).join('\n');
+  save(transcript);
+  notice.textContent = transcript.value === before
+    ? '逐字稿沒有需要替換的內容。'
+    : '已套用 ' + terms.length + ' 組對照及中英文空格。';
+};
 
 for (const button of document.querySelectorAll('[data-export]')) {
   button.onclick = () => {
@@ -231,7 +252,7 @@ $('summarize').onclick = () => {
   // `from` is the index of the model setup to try; the worker asks for a fresh worker when a setup fails to load.
   const launch = from => {
     job?.terminate();
-    job = new Worker('./summarize.js?v=19', { type: 'module' });
+    job = new Worker('./summarize.js?v=21', { type: 'module' });
     arm();
     job.onerror = () => finish('無法載入摘要工具，請重新整理後重試。');
     job.onmessage = ({ data }) => {

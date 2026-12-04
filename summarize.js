@@ -1,5 +1,7 @@
 import { AutoConfig, env, pipeline, TextStreamer } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
 import * as OpenCC from 'https://cdn.jsdelivr.net/npm/opencc-js@1.0.5/+esm';
+import { createDownloadTracker, formatDownload } from './download-progress.js?v=1';
+import { spaceMixedText } from './text-utils.js?v=2';
 import {
   dedupeItems, formatMinutes, formatPrompt, packEntries, parseItems, parseTranscript, verifyItems,
 } from './minutes.js?v=4';
@@ -26,20 +28,20 @@ const INSTRUCTIONS = `你是會議紀錄助理。閱讀逐字稿後，只輸出�
 待辦｜行號｜要做的事｜負責人｜期限
 規則：
 1. 行號是逐字稿每行開頭的 L 編號，填最能佐證該條目的一行。
-2. 只寫逐字稿明確提到的內容，不可加入沒出現的人名、日期或數字。
+2. 只寫逐字稿明確提到的內容，不可加入沒出現的人名、日期或數字。英文單字、術語與專有名詞照逐字稿原文保留，不要翻譯成中文。
 3. 待辦一定要用「｜」分成要做的事、負責人、期限三欄；負責人或期限沒提到時寫「待確認」。
 4. 同一件事只寫一次：已經寫成待辦或決議的，就不要再寫成摘要。
 5. 決議只寫最後定案的版本，後來被改掉或還在討論的提議不算決議。
 6. 沒有決議或待辦時不要輸出該類。寒暄與離題內容不用寫。摘要最多三條。
 範例
 逐字稿：
-L1 原本下週五要上線，可是測試還沒做完。
-L2 那就延到月底，小王負責補測試，二十五號前完成。
+L1 原本下週五要上線，可是 regression test 還沒做完。
+L2 那就延到月底，小王負責補 regression test，二十五號前完成。
 L3 另外印表機壞了，先送修。
 輸出：
-摘要｜L1｜原訂下週五上線，因測試未完成而延到月底。
+摘要｜L1｜原訂下週五上線，因 regression test 未完成而延到月底。
 決議｜L2｜上線延到月底。
-待辦｜L2｜補完測試｜小王｜二十五號前
+待辦｜L2｜補完 regression test｜小王｜二十五號前
 摘要｜L3｜印表機故障，先送修。`;
 const MESSAGES = {
   load: '無法載入摘要模型，請確認網路後重試。',
@@ -96,12 +98,16 @@ async function loadGenerator(choice, from) {
     self.postMessage({ progress: '此瀏覽器不支援所選模型需要的 WebGPU 功能，改用 ' + describe(setup) + '…' });
   }
   const spec = MODELS[setup.model];
+  const track = createDownloadTracker();
   try {
     const options = {
       revision: spec.revision, device: setup.device, dtype: setup.dtype,
       progress_callback: info => {
-        if (info.status === 'progress' && Number.isFinite(info.progress)) {
-          self.postMessage({ progress: '下載 ' + spec.name + '… ' + Math.floor(info.progress) + '%' });
+        const download = track(info);
+        if (download) {
+          self.postMessage({
+            progress: download.percent < 100 ? '下載 ' + spec.name + '… ' + formatDownload(download) : '載入 ' + spec.name + ' 中…',
+          });
         }
       },
     };
@@ -157,7 +163,7 @@ self.onmessage = async ({ data: { text, model, from = 0 } }) => {
       items = items.concat(checked.kept);
     }
     if (!items.length) throw new SummaryError(parsed ? 'ungrounded' : 'empty');
-    self.postMessage({ minutes: formatMinutes(dedupeItems(items)), dropped, model: describe(setup) });
+    self.postMessage({ minutes: spaceMixedText(formatMinutes(dedupeItems(items))), dropped, model: describe(setup) });
   } catch (error) {
     if (error instanceof RetryError) self.postMessage({ retry: error.next, progress: error.notice });
     else self.postMessage({ error: MESSAGES[error?.code] ?? MESSAGES.failed });

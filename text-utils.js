@@ -42,3 +42,42 @@ export function trimOverlap(previous, current, minimum = 3) {
   }
   return current;
 }
+
+const CJK = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff';
+const CJK_THEN_LATIN = new RegExp(`([${CJK}])([A-Za-z])`, 'g');
+const LATIN_THEN_CJK = new RegExp(`([A-Za-z])([${CJK}])`, 'g');
+const GLOSSARY_LINE = /^(.+?)\s*(?:→|->|=>|＝|=|\t)\s*(.+)$/;
+
+// Put a half-width space between Chinese characters and English letters, e.g. "用rerank的" -> "用 rerank 的".
+export function spaceMixedText(text) {
+  return text.replace(CJK_THEN_LATIN, '$1 $2').replace(LATIN_THEN_CJK, '$1 $2');
+}
+
+// Read "聽錯的寫法 → 正確寫法" lines (also ->, =>, =, ＝ or a tab); blank lines and lines starting with # are skipped.
+export function parseGlossary(text) {
+  const entries = [];
+  for (const line of text.split(/\r?\n/)) {
+    const value = line.trim();
+    if (!value || value.startsWith('#')) continue;
+    const match = value.match(GLOSSARY_LINE);
+    const from = match?.[1].trim();
+    const to = match?.[2].trim();
+    if (from && to && from !== to) entries.push({ from, to });
+  }
+  return entries;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Replace every glossary term in one pass, longest term first and ignoring English letter case.
+// Terms that start or end with a letter or digit only match whole words, so "AI" does not change "PAID".
+export function applyGlossary(text, entries) {
+  if (!entries.length) return text;
+  const sorted = [...entries].sort((a, b) => b.from.length - a.from.length);
+  const lookup = new Map(sorted.map(entry => [entry.from.toLowerCase(), entry.to]));
+  const pattern = new RegExp(sorted.map(({ from }) => (/^[A-Za-z0-9]/.test(from) ? '(?<![A-Za-z0-9])' : '')
+    + escapeRegExp(from) + (/[A-Za-z0-9]$/.test(from) ? '(?![A-Za-z0-9])' : '')).join('|'), 'gi');
+  return text.replace(pattern, match => lookup.get(match.toLowerCase()) ?? match);
+}

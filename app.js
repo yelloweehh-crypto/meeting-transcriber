@@ -1,7 +1,64 @@
+import { trimOverlap } from './text-utils.js?v=1';
+
 const $ = id => document.getElementById(id);
-const [audio, start, stop, status, progress, transcript] =
-  ['audio', 'start', 'stop', 'status', 'progress', 'transcript'].map($);
+const [audio, start, stop, status, progress, transcript, minutes, clear, model] =
+  ['audio', 'start', 'stop', 'status', 'progress', 'transcript', 'minutes', 'clear', 'model'].map($);
+const RATE = 16000;
+const MAX_SECONDS = 7200;
+// Each window owns 24 s of audio and sees 3 s more on both sides: 24 + 3 * 2 = 30 s, Whisper's input length.
+const OWN_SECONDS = 24;
+const OVERLAP_SECONDS = 3;
+const STORAGE_PREFIX = 'meeting-transcriber:';
 let worker;
+
+class UserFacingError extends Error {}
+
+// Autosave both text areas in this browser so a reload does not lose them.
+function save(field) {
+  try {
+    localStorage.setItem(STORAGE_PREFIX + field.id, field.value);
+  } catch {
+    // Storage may be full or disabled; the page still works without it.
+  }
+}
+
+for (const field of [transcript, minutes]) {
+  try {
+    const stored = localStorage.getItem(STORAGE_PREFIX + field.id);
+    if (stored !== null) field.value = stored;
+  } catch {
+    // Ignore unavailable storage.
+  }
+  field.addEventListener('input', () => save(field));
+}
+
+// Remember the chosen summary model in this browser.
+try {
+  const storedModel = localStorage.getItem(STORAGE_PREFIX + 'model');
+  if ([...model.options].some(option => option.value === storedModel)) model.value = storedModel;
+} catch {
+  // Ignore unavailable storage.
+}
+model.onchange = () => {
+  try {
+    localStorage.setItem(STORAGE_PREFIX + 'model', model.value);
+  } catch {
+    // Ignore unavailable storage.
+  }
+};
+
+clear.onclick = () => {
+  if (!confirm('要清除逐字稿、會議紀錄及這個瀏覽器中的暫存嗎？')) return;
+  transcript.value = '';
+  minutes.value = minutes.defaultValue;
+  for (const field of [transcript, minutes]) {
+    try {
+      localStorage.removeItem(STORAGE_PREFIX + field.id);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }
+};
 
 audio.onchange = () => {
   start.disabled = !audio.files.length;
@@ -11,7 +68,7 @@ audio.onchange = () => {
 function finish(message) {
   worker?.terminate?.();
   worker = undefined;
-  audio.disabled = false;
+  audio.disabled = clear.disabled = false;
   start.disabled = !audio.files.length;
   stop.disabled = true;
   status.textContent = message;
@@ -23,11 +80,47 @@ function time(seconds) {
     .map(part => String(part).padStart(2, '0')).join(':');
 }
 
+// Read the duration from the file header so an overlong recording is rejected before the costly decode.
+function readDuration(file) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const probe = new Audio();
+    const done = value => {
+      URL.revokeObjectURL(url);
+      probe.removeAttribute('src');
+      resolve(value);
+    };
+    probe.preload = 'metadata';
+    probe.onloadedmetadata = () => done(probe.duration);
+    probe.onerror = () => done(NaN);
+    probe.src = url;
+  });
+}
+
+// Mix down into channel 0 in place and keep only that array, so the other channels can be freed.
+function toMono(decoded) {
+  const mono = decoded.getChannelData(0);
+  const channels = decoded.numberOfChannels;
+  for (let channel = 1; channel < channels; channel++) {
+    const source = decoded.getChannelData(channel);
+    for (let i = 0; i < mono.length; i++) mono[i] += source[i];
+  }
+  if (channels > 1) for (let i = 0; i < mono.length; i++) mono[i] /= channels;
+  return mono;
+}
+
+function readError(error) {
+  if (error instanceof UserFacingError) return error.message;
+  if (error instanceof RangeError) return '錄音太大，瀏覽器記憶體不足。請分割成較短的錄音後重試。';
+  if (error?.name === 'EncodingError') return '無法解碼這個錄音，請改用 M4A、MP3 或 WAV。';
+  return '無法讀取錄音。';
+}
+
 start.onclick = async () => {
   const file = audio.files[0];
   if (!file) return;
   if (transcript.value.trim() && !confirm('開始新轉錄會清除目前的逐字稿。繼續嗎？')) return;
-  start.disabled = audio.disabled = true;
+  start.disabled = audio.disabled = clear.disabled = true;
   stop.disabled = false;
   progress.value = 0;
   status.textContent = '讀取錄音中…';
@@ -36,23 +129,26 @@ start.onclick = async () => {
   worker = run;
   let context;
   try {
-    context = new AudioContext({ sampleRate: 16000 });
-    const decoded = await context.decodeAudioData(await file.arrayBuffer());
+    const duration = await readDuration(file);
     if (worker !== run) return;
-    if (decoded.duration > 7200.5) throw new Error('請選取 120 分鐘以內的錄音。');
+    if (duration > MAX_SECONDS + 0.5) throw new UserFacingError('請選取 120 分鐘以內的錄音。');
+    context = new AudioContext({ sampleRate: RATE });
+    const samples = toMono(await context.decodeAudioData(await file.arrayBuffer()));
+    if (worker !== run) return;
+    if (samples.length / RATE > MAX_SECONDS + 0.5) throw new UserFacingError('請選取 120 分鐘以內的錄音。');
     transcript.value = '';
-    const size = 25 * decoded.sampleRate;
+    save(transcript);
+    const own = OWN_SECONDS * RATE;
+    const overlap = OVERLAP_SECONDS * RATE;
     let offset = 0;
+    let windowStart = 0;
+    let tail = '';
     const send = () => {
-      const end = Math.min(offset + size, decoded.length);
-      const samples = new Float32Array(end - offset);
-      for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
-        const source = decoded.getChannelData(channel);
-        for (let i = 0; i < samples.length; i++) samples[i] += source[offset + i] / decoded.numberOfChannels;
-      }
-      job.postMessage({ samples }, [samples.buffer]);
+      windowStart = Math.max(0, offset - overlap);
+      const segment = samples.slice(windowStart, Math.min(offset + own + overlap, samples.length));
+      job.postMessage({ samples: segment }, [segment.buffer]);
     };
-    job = new Worker('./transcribe.js?v=4', { type: 'module' });
+    job = new Worker('./transcribe.js?v=5', { type: 'module' });
     worker = job;
     job.onmessage = ({ data }) => {
       if (worker !== job) return;
@@ -61,12 +157,22 @@ start.onclick = async () => {
         status.textContent = data.status;
         return;
       }
+      const ownEnd = Math.min(offset + own, samples.length);
       for (const chunk of data.chunks) {
-        transcript.value += '[' + time(offset / 16000 + (chunk.timestamp?.[0] ?? 0)) + '] ' + chunk.text.trim() + '\n';
+        const [from, to] = chunk.timestamp ?? [];
+        const begin = from == null ? offset : windowStart + from * RATE;
+        const middle = to == null ? begin : (begin + windowStart + to * RATE) / 2;
+        // A chunk centred in the overlap belongs to the neighbouring window, which hears it in full.
+        if (chunk.timestamp && (middle < offset || middle >= ownEnd)) continue;
+        const text = trimOverlap(tail, chunk.text.trim());
+        if (!text) continue;
+        transcript.value += '[' + time(begin / RATE) + '] ' + text + '\n';
+        tail = (tail + text).slice(-60);
       }
-      offset = Math.min(offset + size, decoded.length);
-      progress.value = offset / decoded.length;
-      if (offset >= decoded.length) return finish(transcript.value.trim() ? '轉錄完成。' : '轉錄完成，未辨識到文字。');
+      save(transcript);
+      offset = ownEnd;
+      progress.value = offset / samples.length;
+      if (offset >= samples.length) return finish(transcript.value.trim() ? '轉錄完成。' : '轉錄完成，未辨識到文字。');
       status.textContent = '轉錄中… ' + Math.floor(progress.value * 100) + '%';
       send();
     };
@@ -74,7 +180,7 @@ start.onclick = async () => {
     status.textContent = '載入模型中…';
     send();
   } catch (error) {
-    if (worker === job || worker === run) finish(error.message || '無法讀取錄音。');
+    if (worker === job || worker === run) finish(readError(error));
   } finally {
     if (context) await context.close();
   }
@@ -99,13 +205,11 @@ for (const button of document.querySelectorAll('[data-export]')) {
 
 $('summarize').onclick = () => {
   const notice = $('minutes-status');
-  const source = transcript.value.replace(/\[\d{1,3}:\d{2}(?::\d{2})?\]/g, '');
-  const lines = source.split(/(?<=[。！？；])|\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (!lines.length) {
+  const text = transcript.value;
+  if (!text.replace(/\[\d{1,3}:\d{2}(?::\d{2})?\]/g, '').trim()) {
     notice.textContent = '請先完成轉錄或貼上逐字稿。';
     return;
   }
-  const minutes = $('minutes');
   if (minutes.value !== minutes.defaultValue && !confirm('要以新初稿取代目前的會議紀錄嗎？')) return;
 
   const button = $('summarize');
@@ -119,23 +223,38 @@ $('summarize').onclick = () => {
     button.disabled = false;
     notice.textContent = message;
   };
-  try {
-    job = new Worker('./summarize.js?v=12', { type: 'module' });
-    timer = setTimeout(() => finish('整理逾時，請縮短逐字稿後重試。'), 240000);
+  // The timeout restarts on every progress update, so slow CPU mode only fails when it stops advancing.
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => finish('整理逾時：超過 4 分鐘沒有進度，請縮短逐字稿後重試。'), 240000);
+  };
+  // `from` is the index of the model setup to try; the worker asks for a fresh worker when a setup fails to load.
+  const launch = from => {
+    job?.terminate();
+    job = new Worker('./summarize.js?v=19', { type: 'module' });
+    arm();
     job.onerror = () => finish('無法載入摘要工具，請重新整理後重試。');
     job.onmessage = ({ data }) => {
-      if (data.progress) notice.textContent = data.progress;
-      else if (data.error) finish(data.error);
+      if (data.retry !== undefined) {
+        notice.textContent = data.progress;
+        launch(data.retry);
+      } else if (data.progress) {
+        notice.textContent = data.progress;
+        arm();
+      } else if (data.error) finish(data.error);
       else if (data.minutes) {
         minutes.value = data.minutes;
-        finish('已整理會議紀錄，請核對決議及待辦。');
+        save(minutes);
+        finish('已用 ' + data.model + ' 整理會議紀錄'
+          + (data.dropped ? '，略過 ' + data.dropped + ' 個無法對應逐字稿的條目' : '')
+          + '。每條後面的時間可回逐字稿核對。');
       }
     };
-    job.postMessage(source.trim());
+    job.postMessage({ text, model: model.value, from });
+  };
+  try {
+    launch(0);
   } catch {
     finish('無法啟動摘要工具。');
   }
 };
-
-
-

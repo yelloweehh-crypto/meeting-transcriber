@@ -5,7 +5,7 @@ import { spaceMixedText } from './text-utils.js?v=2';
 import {
   buildTopics, dedupeItems, dropExampleLeaks, filterInformative, formatMinutes, formatNotes, formatPrompt, mergeFragments, mergeTopics,
   packEntries, packNotes, parseGroups, parseItems, parseTranscript, verifyItems,
-} from './minutes.js?v=7';
+} from './minutes.js?v=10';
 
 env.allowLocalModels = false;
 env.backends.onnx.wasm.numThreads = 1;
@@ -29,11 +29,12 @@ const NOTE_INSTRUCTIONS = `你是會議紀錄助理。閱讀逐字稿片段（�
 決議｜行號｜會中明確定案的事項
 待辦｜行號｜要做的事｜負責人｜期限
 規則：
-1. 重點要歸納，不要逐句照抄；把講同一件事的多句話合成一條。每段寫 2 到 4 條重點。
-2. 行號填最能佐證該條的一行。
-3. 只寫逐字稿明確提到的內容，不可加入沒出現的人名、日期或數字。英文單字、術語與專有名詞照逐字稿原文保留，不要翻譯成中文。
-4. 逐字稿有語音辨識錯誤，看不懂或不通順的片段直接略過，不要照抄。寒暄、口頭禪與離題內容不用寫。
-5. 決議只在與會者明確同意、拍板或指派時才寫，講解、說明、教學或舉例都不是決議，只寫成重點；決議只寫最後定案的版本；待辦一定要用「｜」分成要做的事、負責人、期限三欄，沒提到時寫「待確認」。沒有決議或待辦就不要輸出該類。
+1. 重點要歸納，不要逐句照抄；把講同一件事的多句話合成一條。條數依使用者訊息開頭的建議，從片段開頭到結尾都要涵蓋，不可只寫前半段。
+2. 每條重點都要寫出具體內容，例如結論、比較、數字、原因或做法；不要寫「說明 XX 的概念」「介紹 XX」這種只點出主題、沒有內容的句子。同一件事只寫一次。
+3. 行號填最能佐證該條的一行。
+4. 只寫逐字稿明確提到的內容，不可加入沒出現的人名、日期或數字。英文單字、術語與專有名詞照逐字稿原文保留，不要翻譯成中文。
+5. 逐字稿有語音辨識錯誤，看不懂或不通順的片段直接略過，不要照抄。寒暄、口頭禪與離題內容不用寫。
+6. 決議只在與會者明確同意或拍板時才寫，待辦只在有人被指派工作時才寫；講解、說明、教學、產品介紹或舉例都只寫成重點。決議只寫最後定案的版本；待辦一定要用「｜」分成要做的事、負責人、期限三欄，沒提到時寫「待確認」。沒有決議或待辦就不要輸出該類。
 範例
 逐字稿：
 L1 原本下週五要上線，可是 regression test 還沒做完。
@@ -182,8 +183,13 @@ self.onmessage = async ({ data: { text, model, from = 0 } }) => {
     let parsed = 0;
     let dropped = 0;
     for (const [index, part] of parts.entries()) {
-      const output = await ask(generate, NOTE_INSTRUCTIONS, formatPrompt(part),
-        '整理第 ' + (index + 1) + '／' + parts.length + ' 段筆記', 350);
+      // Parts are short (about two minutes of speech) because the model only summarises the opening of a long part
+      // however the prompt is worded; about one note per 250 characters.
+      const length = part.reduce((sum, entry) => sum + entry.text.length, 0);
+      const count = Math.min(4, Math.max(2, Math.round(length / 250)));
+      const output = await ask(generate, NOTE_INSTRUCTIONS,
+        '（這段約 ' + length + ' 字，請寫約 ' + count + ' 條重點，涵蓋開頭到結尾）\n' + formatPrompt(part),
+        '整理第 ' + (index + 1) + '／' + parts.length + ' 段筆記', 700);
       const found = parseItems(output);
       const checked = verifyItems(found, part);
       const clean = dropExampleLeaks(checked.kept, EXAMPLE_TERMS, source);

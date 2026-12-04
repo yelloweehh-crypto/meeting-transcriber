@@ -252,7 +252,7 @@ $('summarize').onclick = () => {
   // `from` is the index of the model setup to try; the worker asks for a fresh worker when a setup fails to load.
   const launch = from => {
     job?.terminate();
-    job = new Worker('./summarize.js?v=21', { type: 'module' });
+    job = new Worker('./summarize.js?v=24', { type: 'module' });
     arm();
     job.onerror = () => finish('無法載入摘要工具，請重新整理後重試。');
     job.onmessage = ({ data }) => {

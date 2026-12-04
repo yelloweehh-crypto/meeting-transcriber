@@ -7,6 +7,10 @@ const ITEM = /^[-*•\d.、\s]*(重點|摘要|決議|待辦)\s*[｜|:：]\s*\[?\
 const GROUP = /^[-*•#\s]*主題\s*[｜|:：]\s*(.+?)\s*[｜|:：]\s*([N\d\s,，、]+)$/i;
 // A decision needs one of these words near the cited line; otherwise it is explanation and becomes a note.
 const DECISION_CUES = /決定|決議|定案|拍板|同意|確定|就這樣|改為|改成|改在|延到|延後|通過|採用|不加|維持/;
+// A to-do needs someone being given the work near the cited line; a talk describing a product's features has none.
+const TASK_CUES = /負責|交給|指派|安排|跟進|追蹤|我來|你來|來處理|來負責|請\S{0,6}(做|處理|準備|確認|提供|整理|彙整|回覆|聯絡)|前完成|前給|前把|前回覆|前提交|前提供|前上線|彙整/;
+// Notes that open with "explains / introduces" and stay short only name a topic ("說明 rerank 的基本概念").
+const VAGUE_NOTE = /^(說明|介紹|提到|提及|討論|談到|講解|描述|解釋|分享)/;
 const ENGLISH = /[a-z][a-z0-9+#.\-]*[a-z0-9+#]/g;
 const DIGITS = { 零: 0, 〇: 0, 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 const UNITS = { 十: 10, 百: 100, 千: 1000 };
@@ -54,7 +58,7 @@ export function mergeFragments(entries, minimum = 100) {
 }
 
 // Group consecutive entries into parts of roughly `limit` characters; an entry is never split.
-export function packEntries(entries, limit = 1500) {
+export function packEntries(entries, limit = 600) {
   const parts = [];
   let current = [];
   let size = 0;
@@ -175,7 +179,9 @@ function mentioned(value, source) {
 //   the part as a whole, and every number and English term found in the part.
 // - 決議 and 待辦 must also overlap the lines around the cited one (two before to three after, since small models
 //   often cite a neighbouring line). Owners and deadlines not found in the part become 待確認.
-// - A 決議 without a decision word such as 決定 or 同意 near the cited line is explanation, so it becomes a 重點.
+// - A 決議 without a decision word such as 決定 or 同意 near the cited line is explanation, so it becomes a 重點;
+//   likewise a 待辦 without an assignment word such as 負責 or 交給 becomes a 重點.
+// - A short 重點 that opens with 說明 or 介紹 only names a topic ("說明 X 的基本概念") and is dropped as empty.
 export function verifyItems(items, part, threshold = 0.3, noteThreshold = 0.2) {
   const byId = new Map(part.map(entry => [entry.id, entry]));
   const source = part.map(entry => entry.text).join('\n');
@@ -186,7 +192,7 @@ export function verifyItems(items, part, threshold = 0.3, noteThreshold = 0.2) {
     const cited = byId.get(item.id);
     const evidence = [-2, -1, 0, 1, 2, 3].map(offset => byId.get(item.id + offset)?.text ?? '').join('\n');
     const grounded = cited && factsSupported(item.content, source) && (item.kind === '重點'
-      ? normalize(item.content).length >= 6 && support(item.content, source) >= noteThreshold
+      ? normalize(item.content).length >= 6 && !isVague(item.content) && support(item.content, source) >= noteThreshold
       : normalize(item.content).length >= 4 && support(item.content, evidence) >= threshold);
     if (!grounded) {
       dropped++;
@@ -194,7 +200,17 @@ export function verifyItems(items, part, threshold = 0.3, noteThreshold = 0.2) {
     }
     const result = { ...item, time: cited.time };
     if (item.kind === '決議' && !DECISION_CUES.test(evidence)) result.kind = '重點';
-    if (item.kind === '待辦') {
+    if (item.kind === '待辦' && !TASK_CUES.test(evidence)) {
+      result.kind = '重點';
+      delete result.owner;
+      delete result.deadline;
+    }
+    // A demoted item is now a note, so it must pass the empty-note check too.
+    if (result.kind === '重點' && item.kind !== '重點' && isVague(result.content)) {
+      dropped++;
+      continue;
+    }
+    if (result.kind === '待辦') {
       result.owner = mentioned(item.owner, source) ? item.owner : UNKNOWN;
       result.deadline = mentioned(item.deadline, source)
         && numbersOf(item.deadline).every(number => sourceNumbers.has(number)) ? item.deadline : UNKNOWN;
@@ -218,15 +234,34 @@ function sameTask(a, b) {
   return a.kind === '待辦' && b.kind === '待辦' && a.owner !== UNKNOWN && a.owner === b.owner && a.deadline === b.deadline;
 }
 
-// Merge near-identical items of the same kind; a later decision replaces an earlier similar one.
-// Then drop an item that repeats an item of a more actionable kind (note < decision < to-do).
+export function isVague(text, minimum = 35) {
+  return VAGUE_NOTE.test(text.trim()) && normalize(text).length < minimum;
+}
+
+// Whether two sentences say the same thing: similar wording overall, or the shorter one almost entirely contained in
+// the longer one (a reworded summary of the same point). If the shorter one states a number the longer one lacks
+// (12月17日 vs 12月18日), they are different facts and never repeats.
+export function isRepeat(a, b, threshold = 0.45, containment = 0.8) {
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  const longerNumbers = new Set(numbersOf(longer));
+  if (!numbersOf(shorter).every(number => longerNumbers.has(number))) return false;
+  return similarity(a, b) >= threshold || support(shorter, longer) >= containment;
+}
+
+// Merge repeated items of the same kind: a later decision replaces an earlier similar one, and a repeated note keeps
+// the longer wording at the earlier time. Then drop an item that repeats an item of a more actionable kind
+// (note < decision < to-do).
 export function dedupeItems(items, threshold = 0.6, taskThreshold = 0.3, crossThreshold = 0.4) {
   const result = [];
   for (const item of items) {
-    const index = result.findIndex(other => other.kind === item.kind
-      && similarity(other.content, item.content) >= (sameTask(other, item) ? taskThreshold : threshold));
+    const index = result.findIndex(other => other.kind === item.kind && (item.kind === '重點'
+      ? isRepeat(other.content, item.content)
+      : similarity(other.content, item.content) >= (sameTask(other, item) ? taskThreshold : threshold)));
     if (index === -1) result.push(item);
     else if (item.kind === '決議') result[index] = item;
+    else if (item.kind === '重點' && item.content.length > result[index].content.length) {
+      result[index] = { ...result[index], content: item.content };
+    }
   }
   return result.filter(item => !result.some(other => PRIORITY[other.kind] > PRIORITY[item.kind]
     && similarity(other.content, item.content) >= crossThreshold));
@@ -285,7 +320,7 @@ export function buildTopics(groups, notes, source) {
 }
 
 // Merge topics with similar titles (batches of a long meeting may name the same topic twice) and drop repeated points.
-export function mergeTopics(topics, threshold = 0.5, pointThreshold = 0.6) {
+export function mergeTopics(topics, threshold = 0.5) {
   const merged = [];
   for (const topic of topics) {
     const same = topic.title && merged.find(other => other.title
@@ -295,7 +330,7 @@ export function mergeTopics(topics, threshold = 0.5, pointThreshold = 0.6) {
   }
   for (const topic of merged) {
     topic.points = topic.points.filter((point, index) => !topic.points.slice(0, index)
-      .some(other => similarity(other.text, point.text) >= pointThreshold));
+      .some(other => isRepeat(other.text, point.text)));
   }
   return merged;
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  buildTopics, chineseToNumber, dedupeItems, dropExampleLeaks, englishTermsOf, factsSupported, filterInformative, formatMinutes,
+  buildTopics, chineseToNumber, dedupeItems, dropExampleLeaks, isRepeat, isVague, englishTermsOf, factsSupported, filterInformative, formatMinutes,
   formatNotes, formatPrompt, mergeFragments, mergeTopics, normalizeNumbers, numbersOf, packEntries, packNotes,
   parseGroups, parseItems, parseTranscript, similarity, support, verifyItems,
 } from '../minutes.js';
@@ -31,9 +31,9 @@ describe('parseTranscript', () => {
 });
 
 describe('packEntries and formatPrompt', () => {
-  test('defaults to about 1500 characters per part', () => {
+  test('defaults to about 600 characters per part', () => {
     const entries = parseTranscript(Array.from({ length: 80 }, () => '甲'.repeat(40)).join('\n'));
-    assert.ok(packEntries(entries).every(part => part.reduce((sum, entry) => sum + entry.text.length, 0) <= 1500));
+    assert.ok(packEntries(entries).every(part => part.reduce((sum, entry) => sum + entry.text.length, 0) <= 600));
     assert.ok(packEntries(entries).length > 1);
   });
 
@@ -146,6 +146,30 @@ describe('verifyItems', () => {
     assert.equal(kept[0].kind, '重點');
   });
 
+  test('turns a to-do without an assignment word into a note', () => {
+    const lines = parseTranscript('Ranker 3 和 Ranker 3 Lite 是 9.0 釋出後推出的模型。');
+    const { kept } = verifyItems([{ kind: '待辦', id: 1, content: '開發 Ranker 3', owner: 'Ranker', deadline: '待確認' }], lines);
+    assert.deepEqual(kept, [{ kind: '重點', id: 1, content: '開發 Ranker 3', time: null }]);
+  });
+
+  test('drops a demoted decision or to-do that only names a topic', () => {
+    const lines = parseTranscript('然後就是咱們去使用它，怎麼去啟用這個 reranking，怎麼選模型。');
+    assert.equal(verifyItems([{ kind: '決議', id: 1, content: '說明 reranking 的使用方式及模型選擇。' }], lines).dropped, 1);
+    assert.equal(verifyItems([{ kind: '待辦', id: 1, content: '說明 reranking 的使用方式', owner: '待確認', deadline: '待確認' }], lines).dropped, 1);
+  });
+
+  test('keeps a to-do when someone is given the work', () => {
+    const lines = parseTranscript('那這個 benchmark 交給阿明重跑，週五前回覆。');
+    const { kept } = verifyItems([{ kind: '待辦', id: 1, content: '重跑 benchmark', owner: '阿明', deadline: '週五前' }], lines);
+    assert.equal(kept[0].kind, '待辦');
+  });
+
+  test('drops a note that only names a topic', () => {
+    const lines = parseTranscript('Reranking 會把 query 跟每份文件一起送進模型打分數，再由高到低排序。');
+    assert.equal(verifyItems([{ kind: '重點', id: 1, content: '說明 Reranking 的排序機制。' }], lines).dropped, 1);
+    assert.equal(verifyItems([{ kind: '重點', id: 1, content: 'Reranking 把 query 與文件一起送進模型打分數再排序' }], lines).kept.length, 1);
+  });
+
   test('drops items citing a line outside the part', () => {
     assert.equal(verifyItems([{ kind: '決議', id: 99, content: '新版網站改在12月17日上線' }], part).dropped, 1);
   });
@@ -181,6 +205,30 @@ describe('verifyItems', () => {
   });
 });
 
+describe('isVague and isRepeat', () => {
+  test('flags short topic-only notes', () => {
+    assert.ok(isVague('說明 Reventing 的使用與基本概念。'));
+    assert.ok(isVague('介紹檔案內容與重點標示'));
+    assert.ok(isVague('說明 Reventing 的使用方式，包括模型選擇與測試方法。'));
+    assert.equal(isVague('說明 Ranker 3 相較 2.5 在長文件與 code 的排序質量更高，且 API 不需變更、不用重建索引。'), false);
+    assert.equal(isVague('Ranker 3 提升長檔案與 code 的排序能力。'), false);
+  });
+
+  test('treats a reworded or shortened point as a repeat', () => {
+    assert.ok(isRepeat('Ranker 3 提升長檔案與 code 排序能力。', 'Ranker 3 相較於 Ranker 2.5，提升了長檔案與 code 的排序能力。'));
+    assert.ok(isRepeat('API 不變，外部索引已準備。', '從 2.5 到 3 的 API 不變，外部索引已準備。'));
+    assert.ok(isRepeat('API 不變，外部索引已準備好。', 'API 不變，也不需重建索引，外部索引已準備好。'));
+  });
+
+  test('never treats sentences with different numbers as repeats', () => {
+    assert.equal(isRepeat('新版網站改在12月17日上線', '新版網站改在12月18日上線'), false);
+  });
+
+  test('does not treat different points as repeats', () => {
+    assert.equal(isRepeat('Ranker 3 提升長檔案排序能力', 'API 不變，外部索引已準備'), false);
+  });
+});
+
 describe('dropExampleLeaks', () => {
   test('drops items using example-only words the transcript never says', () => {
     const items = [
@@ -207,6 +255,14 @@ describe('dedupeItems', () => {
       { kind: '待辦', id: 2, content: '修好付款錯誤' },
     ]);
     assert.deepEqual(items.map(item => item.id), [1, 2]);
+  });
+
+  test('merges a reworded note and keeps the longer wording at the earlier time', () => {
+    const items = dedupeItems([
+      { kind: '重點', id: 5, time: '00:05:29', content: 'Ranker 3 提升長檔案與 code 排序能力。' },
+      { kind: '重點', id: 6, time: '00:05:48', content: 'Ranker 3 相較於 Ranker 2.5，提升了長檔案與 code 的排序能力。' },
+    ]);
+    assert.deepEqual(items, [{ kind: '重點', id: 5, time: '00:05:29', content: 'Ranker 3 相較於 Ranker 2.5，提升了長檔案與 code 的排序能力。' }]);
   });
 
   test('lets a later similar decision replace an earlier one', () => {

@@ -13,7 +13,11 @@
 <h2>選取錄音</h2>
 <label for="audio">錄音檔（例如 M4A、MP3、WAV）</label>
 <input id="audio" type="file" accept="audio/*,.m4a,.mp3,.wav">
-<p>使用 Whisper Small 高精準轉錄。</p>
+<label for="asr-model">語音模型（免費，在瀏覽器內執行）</label>
+<select id="asr-model">
+<option value="turbo">精準：Whisper large-v3-turbo（約 560 MB，需要支援 WebGPU）</option>
+<option value="small">相容：Whisper Small（約 250 MB，任何瀏覽器，較慢也較不準）</option>
+</select>
 <div><button id="start" disabled>開始轉錄</button> <button id="stop" disabled>停止</button></div>
 <p id="status" role="status">請先選取錄音。</p>
 <progress id="progress" aria-label="轉錄進度" max="1" value="0"></progress>
@@ -57,7 +61,7 @@
 <button id="clear">清除暫存內容</button>
 </section>
 </main>
-<script type="module" src="./app.js?v=28"></script>
+<script type="module" src="./app.js?v=29"></script>
 </html>
 
 
